@@ -26,6 +26,10 @@ video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:
 body.hit #cross{background:var(--g);width:5px;margin-left:-2.5px}
 body.hit #ring{border-color:var(--g)}
 body.hit #msg{color:var(--g)}
+#lflag{position:fixed;left:50%;bottom:calc(50% + 35px);width:4px;height:64px;margin-left:-2px;background:#fff;box-shadow:0 0 0 1px #000a;pointer-events:none;display:none}
+#lflag span{position:absolute;left:4px;top:0;background:var(--g);color:#0b130d;font-weight:800;font-size:18px;line-height:1;padding:6px 22px 6px 8px;clip-path:polygon(0 0,100% 50%,0 100%)}
+body.hit #lflag{display:block}
+body.left #lflag span{left:auto;right:4px;padding:6px 8px 6px 22px;clip-path:polygon(100% 0,0 50%,100% 100%)}
 #bot{position:fixed;left:0;right:0;bottom:0;padding:24px 12px calc(env(safe-area-inset-bottom) + 12px);background:linear-gradient(#0000,#000d 35%)}
 #tape{width:100%;height:60px;display:block}
 .row{display:flex;gap:8px;margin-top:10px;align-items:center}
@@ -43,6 +47,7 @@ button.sm{flex:0 0 52px}
 <video id="v" playsinline muted autoplay></video>
 <div id="cross"></div>
 <div id="ring"></div>
+<div id="lflag"><span id="lft">30°</span></div>
 
 <div id="top">
   <div id="ang">—</div>
@@ -77,7 +82,9 @@ button.sm{flex:0 0 52px}
 #gl figure{margin:0 0 16px}
 #gl img{width:100%;border-radius:10px;display:block}
 #gl figcaption{font-size:14px;margin-top:6px;display:flex;gap:12px;justify-content:space-between;align-items:center}
-#gl a{color:var(--y)}
+#gl .act{display:flex;gap:8px;margin-top:8px}
+#gl .act button{min-height:44px;font-size:15px}
+#gl .empty{opacity:.75;margin:0 0 16px}
 </style>
 <div id="start">
   <h1>Angle de tir 30°</h1>
@@ -86,18 +93,19 @@ button.sm{flex:0 0 52px}
     <li>Au poste, tenez le téléphone droit, caméra vers le paysage.</li>
     <li>Placez la mire sur le poste voisin et appuyez sur « Voisin = 0° ».</li>
     <li>Tournez lentement. À 30°, la mire passe au vert et le téléphone vibre (Android).</li>
-    <li>Repérez l'élément sous la mire : arbre, souche, rocher. Prenez une photo si utile.</li>
+    <li>Repérez l'élément sous la mire : arbre, souche, rocher. La photo pose un fanion « 30° » sur ce point et reste enregistrée dans l'application.</li>
     <li>Faites de même de l'autre côté et pour l'autre voisin. Refaites le 0° avant chaque mesure.</li>
   </ol>
   <p class="note">Aide au repérage uniquement. Elle ne remplace ni les consignes de la battue ni le contrôle visuel avant le tir.</p>
   <button class="p" id="go" style="width:100%">Démarrer la caméra</button>
+  <button class="s" id="galb2" style="width:100%;margin-top:10px">Voir les repères enregistrés</button>
   <div id="err"></div>
 </div>
 
 <div id="gal" hidden>
   <h2>Repères photographiés</h2>
   <div id="gl"></div>
-  <button class="p" id="galx" style="width:100%">Retour à la caméra</button>
+  <button class="p" id="galx" style="width:100%">Retour</button>
 </div>
 
 <script>
@@ -106,7 +114,7 @@ const $ = id => document.getElementById(id);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 const D = Math.PI / 180;
 let ref = null, sx = null, sy = 0, head = null, elev = 0, T = 30;
-let wasHit = false, lastEvt = 0, t0 = 0, wl = null, shots = 0;
+let wasHit = false, lastEvt = 0, t0 = 0, wl = null;
 
 const norm = a => ((a % 360) + 540) % 360 - 180;
 const fmt = (a, d = 1) => a.toFixed(d).replace('.', ',');
@@ -264,51 +272,179 @@ function frame() {
     $('msg').textContent = (diff > 0 ? 'Tournez vers la droite : ' : 'Tournez vers la gauche : ') + fmt(Math.abs(diff)) + '°';
   }
   document.body.classList.toggle('hit', hit);
+  document.body.classList.toggle('left', side < 0);
+  $('lft').textContent = T + '°';
   if (hit && !wasHit && navigator.vibrate) navigator.vibrate([60, 40, 60]);
   wasHit = hit;
   drawTape(rel);
 }
 
-// Photo du repère
-$('snap').onclick = () => {
+// Stockage des photos (IndexedDB, sur le téléphone uniquement)
+const dbp = new Promise(res => {
+  try {
+    const r = indexedDB.open('angle30', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('shots', { keyPath: 'id', autoIncrement: true });
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => res(null);
+  } catch (e) { res(null); }
+});
+const mem = [];
+async function store(mode, fn) {
+  const db = await dbp;
+  if (!db) return null;
+  return new Promise(res => {
+    try {
+      const t = db.transaction('shots', mode);
+      const q = fn(t.objectStore('shots'));
+      t.oncomplete = () => res(q ? q.result : null);
+      t.onerror = () => res(null);
+    } catch (e) { res(null); }
+  });
+}
+async function allShots() {
+  const r = await store('readonly', s => s.getAll());
+  return (r || mem).slice().sort((x, y) => y.ts - x.ts);
+}
+async function addShot(rec) {
+  const id = await store('readwrite', s => s.add(rec));
+  if (id == null) { rec.id = Date.now(); mem.push(rec); }
+}
+async function delShot(id) {
+  const ok = await store('readwrite', s => s.delete(id));
+  const i = mem.findIndex(m => m.id === id);
+  if (i >= 0) mem.splice(i, 1);
+}
+async function count() {
+  const n = (await allShots()).length;
+  $('galb').textContent = 'Repères (' + n + ')';
+  $('galb2').textContent = 'Voir les repères enregistrés (' + n + ')';
+}
+count();
+try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
+
+// Fanion dessiné sur la photo, au point visé
+function drawFlag(x, cx, cy, u, dir, txt, col) {
+  const H = x.canvas.height, gap = u * 1.7;
+  x.save();
+  // ligne de visée, interrompue autour du point visé pour le laisser visible
+  for (const [y0, y1] of [[0, cy - gap], [cy + gap, H]]) {
+    x.setLineDash([u * 0.5, u * 0.35]);
+    x.strokeStyle = '#0009'; x.lineWidth = Math.max(3, u * 0.12);
+    x.beginPath(); x.moveTo(cx, y0); x.lineTo(cx, y1); x.stroke();
+    x.strokeStyle = col; x.lineWidth = Math.max(2, u * 0.06);
+    x.beginPath(); x.moveTo(cx, y0); x.lineTo(cx, y1); x.stroke();
+  }
+  x.setLineDash([]);
+  // mât planté au-dessus du point visé, pointe vers le bas
+  const bot = cy - gap, top = cy - u * 8;
+  x.lineCap = 'round';
+  x.strokeStyle = '#111'; x.lineWidth = u * 0.3;
+  x.beginPath(); x.moveTo(cx, bot); x.lineTo(cx, top); x.stroke();
+  x.strokeStyle = '#fff'; x.lineWidth = u * 0.16;
+  x.beginPath(); x.moveTo(cx, bot); x.lineTo(cx, top); x.stroke();
+  x.beginPath(); x.moveTo(cx - u * 0.5, bot - u * 0.2); x.lineTo(cx + u * 0.5, bot - u * 0.2); x.lineTo(cx, cy - u * 1.05); x.closePath();
+  x.fillStyle = '#fff'; x.fill(); x.lineWidth = u * 0.1; x.strokeStyle = '#111'; x.stroke();
+  // fanion
+  x.font = '800 ' + Math.round(u * 1.5) + 'px system-ui,-apple-system,sans-serif';
+  const tw = x.measureText(txt).width;
+  const L = tw * 1.8 + u * 2.4, h = u * 2.8;
+  x.beginPath(); x.moveTo(cx, top); x.lineTo(cx + dir * L, top + h / 2); x.lineTo(cx, top + h); x.closePath();
+  x.fillStyle = col; x.fill();
+  x.lineJoin = 'round'; x.lineWidth = u * 0.14; x.strokeStyle = '#111'; x.stroke();
+  x.fillStyle = '#111'; x.textBaseline = 'middle'; x.textAlign = dir > 0 ? 'left' : 'right';
+  x.fillText(txt, cx + dir * u * 0.5, top + h / 2 + u * 0.05);
+  // cercle autour du point visé
+  x.lineWidth = u * 0.2; x.strokeStyle = '#111';
+  x.beginPath(); x.arc(cx, cy, u * 0.9, 0, Math.PI * 2); x.stroke();
+  x.lineWidth = u * 0.1; x.strokeStyle = col;
+  x.beginPath(); x.arc(cx, cy, u * 0.9, 0, Math.PI * 2); x.stroke();
+  x.restore();
+}
+
+$('snap').onclick = async () => {
   const v = $('v');
   if (!v.videoWidth) return;
   const W = v.videoWidth, H = v.videoHeight;
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   const x = c.getContext('2d');
   x.drawImage(v, 0, 0, W, H);
-  const lw = Math.max(3, Math.round(W / 300));
-  x.fillStyle = document.body.classList.contains('hit') ? '#3ddc84' : '#ffd24a';
-  x.fillRect(W / 2 - lw / 2, 0, lw, H);
-  let label;
-  if (ref == null || head == null) label = 'Angle non calibré';
-  else {
-    const rel = norm(head - ref);
-    label = fmt(Math.abs(rel)) + '° ' + (rel >= 0 ? 'à droite' : 'à gauche') + ' du voisin';
-  }
+  const u = Math.max(W, H) / 50;
   const now = new Date();
   const p = n => String(n).padStart(2, '0');
   const stamp = p(now.getDate()) + '/' + p(now.getMonth() + 1) + '/' + now.getFullYear() + ' ' + p(now.getHours()) + ':' + p(now.getMinutes());
-  const fs = Math.round(H / 22);
-  x.font = '700 ' + fs + 'px system-ui,sans-serif';
-  const txt = label + '  ·  ' + stamp;
-  const tw = x.measureText(txt).width;
-  x.fillStyle = '#000b'; x.fillRect(0, H - fs * 2, Math.min(W, tw + fs * 1.2), fs * 2);
-  x.fillStyle = '#fff'; x.fillText(txt, fs * 0.6, H - fs * 0.65);
-  const url = c.toDataURL('image/jpeg', 0.85);
-
-  shots++;
-  const fig = document.createElement('figure');
-  const img = document.createElement('img'); img.src = url; img.alt = label;
-  const cap = document.createElement('figcaption');
-  const sp = document.createElement('span'); sp.textContent = label + ' · ' + stamp;
-  const a = document.createElement('a'); a.href = url; a.download = 'repere-' + shots + '.jpg'; a.textContent = 'Enregistrer';
-  cap.append(sp, a); fig.append(img, cap);
-  $('gl').prepend(fig);
-  $('galb').textContent = 'Repères (' + shots + ')';
+  let label, sub, flagTxt, col, dir = 1;
+  if (ref == null || head == null) {
+    label = 'Angle non calibré'; sub = 'Faites le 0° sur le voisin avant la photo';
+    flagTxt = '?'; col = '#ff9f1a';
+  } else {
+    const rel = norm(head - ref);
+    dir = rel >= 0 ? 1 : -1;
+    const sideTxt = dir > 0 ? 'à droite' : 'à gauche';
+    const hit = Math.abs(Math.abs(rel) - T) <= 0.5;
+    if (hit) {
+      label = 'Repère ' + T + '° ' + sideTxt + ' du voisin';
+      flagTxt = T + '°'; col = '#3ddc84';
+    } else {
+      label = 'Mesure ' + fmt(Math.abs(rel)) + '° ' + sideTxt + ' du voisin (cible ' + T + '°)';
+      flagTxt = fmt(Math.abs(rel)) + '°'; col = '#ff9f1a';
+    }
+    sub = 'Mesuré : ' + fmt(Math.abs(rel)) + '° · ' + stamp;
+  }
+  drawFlag(x, W / 2, H / 2, u, dir, flagTxt, col);
+  const fs = Math.round(u * 1.15), pad = Math.round(u * 0.6);
+  x.font = '700 ' + fs + 'px system-ui,-apple-system,sans-serif';
+  const bh = fs * 2 + pad * 3;
+  x.fillStyle = '#000c'; x.fillRect(0, H - bh, W, bh);
+  x.fillStyle = col; x.fillRect(0, H - bh, Math.max(6, u * 0.25), bh);
+  x.textAlign = 'left'; x.textBaseline = 'alphabetic';
+  x.fillStyle = '#fff'; x.fillText(label, pad * 2, H - bh + pad + fs * 0.9);
+  x.font = '500 ' + Math.round(fs * 0.85) + 'px system-ui,-apple-system,sans-serif';
+  x.fillStyle = '#ddd'; x.fillText(sub, pad * 2, H - pad * 1.2);
+  const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88));
+  if (!blob) return;
+  await addShot({ ts: now.getTime(), label, stamp, blob });
+  count();
   if (navigator.vibrate) navigator.vibrate(30);
+  const b = $('snap'); b.textContent = 'Photo enregistrée'; setTimeout(() => { b.textContent = 'Photo repère'; }, 1500);
 };
-$('galb').onclick = () => { $('gal').hidden = false; };
+
+let urls = [];
+async function renderGal() {
+  urls.forEach(u => URL.revokeObjectURL(u)); urls = [];
+  const gl = $('gl'); gl.textContent = '';
+  const list = await allShots();
+  if (!list.length) {
+    const e = document.createElement('p'); e.className = 'empty';
+    e.textContent = 'Aucune photo de repère pour le moment.';
+    gl.append(e); return;
+  }
+  for (const r of list) {
+    const url = URL.createObjectURL(r.blob); urls.push(url);
+    const fig = document.createElement('figure');
+    const img = document.createElement('img'); img.src = url; img.alt = r.label;
+    const cap = document.createElement('figcaption'); cap.textContent = r.label + ' · ' + r.stamp;
+    const act = document.createElement('div'); act.className = 'act';
+    const sv = document.createElement('button'); sv.className = 's'; sv.textContent = 'Enregistrer dans Photos';
+    sv.onclick = async () => {
+      const f = new File([r.blob], 'repere-' + r.ts + '.jpg', { type: 'image/jpeg' });
+      try {
+        if (navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f] }); return; }
+      } catch (e) { if (e && e.name === 'AbortError') return; }
+      const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.append(a); a.click(); a.remove();
+    };
+    const dl = document.createElement('button'); dl.className = 's'; dl.textContent = 'Supprimer';
+    dl.onclick = async () => {
+      if (dl.dataset.c) { await delShot(r.id); count(); renderGal(); }
+      else { dl.dataset.c = '1'; dl.textContent = 'Confirmer'; dl.style.background = '#ff5a4e'; }
+    };
+    act.append(sv, dl);
+    fig.append(img, cap, act);
+    gl.append(fig);
+  }
+}
+const openGal = () => { renderGal(); $('gal').hidden = false; };
+$('galb').onclick = openGal;
+$('galb2').onclick = openGal;
 $('galx').onclick = () => { $('gal').hidden = true; };
 }
 </script>
